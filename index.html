@@ -1,0 +1,385 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <!-- 브라우저 탭 제목은 아래 스크립트에서 자동 생성됩니다 -->
+    <title>로딩 중...</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800&display=swap');
+        body { font-family: 'Inter', sans-serif; }
+        .animate-fade-in { animation: fadeIn 0.5s ease-out; }
+        @keyframes fadeIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+    </style>
+</head>
+<body class="bg-slate-50 text-slate-900 min-h-screen">
+
+    <div id="app">
+        <div class="flex items-center justify-center min-h-screen">
+            <div class="text-center p-6">
+                <div id="loading-spinner" class="w-12 h-12 border-4 border-indigo-600 border-t-transparent rounded-full animate-spin mx-auto mb-4"></div>
+                <p id="status-text" class="text-slate-500 text-lg font-semibold">시스템을 불러오는 중...</p>
+                <div id="error-display" class="mt-4 hidden"></div>
+            </div>
+        </div>
+    </div>
+
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, setDoc, collection, addDoc, onSnapshot, Timestamp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // ==========================================================
+        // 🏁 [사용자 설정 영역] 프로젝트 이름을 변경했습니다!
+        // ==========================================================
+        const CONFIG = {
+            projectName: "Sentence Builder", 
+            appId: "my-unique-quiz-builder-01"      
+        };
+
+        // 브라우저 탭 제목 자동 설정
+        document.title = CONFIG.projectName;
+
+        // Firebase Configuration
+        const firebaseConfig = {
+            apiKey: "AIzaSyCfDzWfFK07Y47SljQ8OCwrttXp7ckRnvw",
+            authDomain: "sentence-builder-7963a.firebaseapp.com",
+            projectId: "sentence-builder-7963a",
+            storageBucket: "sentence-builder-7963a.firebasestorage.app",
+            messagingSenderId: "390541943290",
+            appId: "1:390541943290:web:a84914e8b7a741fab80443",
+            measurementId: "G-HMEWFF92S2"
+        };
+
+        let state = {
+            view: 'home',
+            user: null,
+            quizData: null,
+            submissions: [],
+            studentName: '',
+            studentId: '',
+            currentIndex: 0,
+            userOrder: [],
+            availableChunks: [],
+            score: 0,
+            showResult: null,
+            isFinished: false,
+            initPhase: 'auth'
+        };
+
+        let app, auth, db;
+
+        function updateStatus(text, isError = false) {
+            const statusEl = document.getElementById('status-text');
+            const errorEl = document.getElementById('error-display');
+            const spinner = document.getElementById('loading-spinner');
+            
+            if (statusEl) statusEl.textContent = text;
+            if (isError) {
+                if (spinner) spinner.classList.add('hidden');
+                if (errorEl) {
+                    errorEl.classList.remove('hidden');
+                    errorEl.innerHTML = `
+                        <div class="bg-red-50 text-red-600 p-4 rounded-xl text-sm border border-red-100 mt-4 max-w-sm mx-auto">
+                            <strong>원인:</strong> ${text}<br>
+                            <p class="mt-2 opacity-80">Firestore Rules 또는 인증 설정을 다시 확인해주세요.</p>
+                            <button onclick="location.reload()" class="mt-4 px-4 py-2 bg-red-600 text-white rounded-lg font-bold">다시 시도</button>
+                        </div>
+                    `;
+                }
+            }
+        }
+
+        try {
+            app = initializeApp(firebaseConfig);
+            auth = getAuth(app);
+            db = getFirestore(app);
+
+            onAuthStateChanged(auth, async (user) => {
+                if (!user) {
+                    try { await signInAnonymously(auth); } 
+                    catch (err) { updateStatus("로그인 실패: " + err.message, true); }
+                    return;
+                }
+                state.user = user;
+                startDataListeners();
+            });
+        } catch (err) {
+            updateStatus("오류: " + err.message, true);
+        }
+
+        function startDataListeners() {
+            onSnapshot(doc(db, 'artifacts', CONFIG.appId, 'public', 'data', 'quizzes', 'active'), 
+                (snap) => {
+                    state.quizData = snap.exists() ? snap.data() : null;
+                    state.initPhase = 'ready';
+                    render();
+                }, 
+                (err) => updateStatus("데이터 권한 오류: " + err.message, true)
+            );
+
+            onSnapshot(collection(db, 'artifacts', CONFIG.appId, 'public', 'data', 'submissions'), 
+                (snap) => {
+                    state.submissions = snap.docs.map(d => ({ id: d.id, ...d.data() }))
+                        .sort((a, b) => (b.submittedAt?.seconds || 0) - (a.submittedAt?.seconds || 0));
+                    if (state.initPhase === 'ready') render();
+                },
+                (err) => console.error("제출 로드 오류:", err)
+            );
+        }
+
+        function render() {
+            const root = document.getElementById('app');
+            if (state.view === 'teacher') root.innerHTML = renderTeacherView();
+            else if (state.view === 'student_login') root.innerHTML = renderStudentLogin();
+            else if (state.view === 'student_quiz') root.innerHTML = renderStudentQuiz();
+            else root.innerHTML = renderHomeView();
+        }
+
+        window.setView = (v) => { state.view = v; render(); };
+
+        function renderHomeView() {
+            return `
+                <div class="max-w-6xl mx-auto p-6 animate-fade-in py-20">
+                    <div class="text-center mb-16">
+                        <h1 class="text-6xl font-extrabold mb-4 bg-clip-text text-transparent bg-gradient-to-r from-indigo-600 to-violet-600">${CONFIG.projectName}</h1>
+                        <p class="text-xl text-slate-500 font-medium italic">Master sentence structures through fun chunking puzzles.</p>
+                    </div>
+                    <div class="grid grid-cols-1 md:grid-cols-2 gap-8 max-w-4xl mx-auto">
+                        <div onclick="setView('teacher')" class="bg-white p-8 rounded-3xl border border-slate-200 shadow-sm hover:shadow-xl hover:border-indigo-300 transition-all cursor-pointer group">
+                            <div class="w-14 h-14 bg-indigo-100 rounded-2xl flex items-center justify-center text-indigo-600 mb-6 group-hover:bg-indigo-600 group-hover:text-white transition-all font-bold text-xl">교사</div>
+                            <h3 class="text-2xl font-bold mb-2 text-slate-800">교사 대시보드</h3>
+                            <p class="text-slate-500 leading-relaxed">지문을 등록하고 학생들의 학습 현황을 관리합니다.</p>
+                        </div>
+                        <div onclick="setView('student_login')" class="bg-white p-8 rounded-3xl border border-slate-200 shadow-sm hover:shadow-xl hover:border-emerald-300 transition-all cursor-pointer group">
+                            <div class="w-14 h-14 bg-emerald-50 rounded-2xl flex items-center justify-center text-emerald-600 mb-6 group-hover:bg-emerald-600 group-hover:text-white transition-all font-bold text-xl">학생</div>
+                            <h3 class="text-2xl font-bold mb-2 text-slate-800">학습 시작하기</h3>
+                            <p class="text-slate-500 leading-relaxed">준비된 문장을 올바른 순서로 배열하며 공부합니다.</p>
+                        </div>
+                    </div>
+                </div>
+            `;
+        }
+
+        function renderTeacherView() {
+            const rows = state.submissions.map(s => `
+                <tr class="border-b border-slate-50 hover:bg-slate-50 transition-colors">
+                    <td class="py-4 font-medium pl-6">${String(s.studentId || '-')}</td>
+                    <td class="py-4 font-medium">${String(s.name || '무명')}</td>
+                    <td class="py-4 font-bold text-indigo-600">${s.score} / ${s.total}</td>
+                    <td class="py-4 text-xs text-slate-400 pr-6">${s.submittedAt ? new Date(s.submittedAt.seconds * 1000).toLocaleString() : '-'}</td>
+                </tr>
+            `).join('');
+
+            return `
+                <div class="max-w-6xl mx-auto p-6 animate-fade-in">
+                    <button onclick="setView('home')" class="mb-6 text-slate-400 hover:text-indigo-600 font-semibold transition-all flex items-center gap-2">← 홈으로</button>
+                    <div class="grid grid-cols-1 lg:grid-cols-3 gap-8">
+                        <div class="lg:col-span-1 space-y-6">
+                            <div class="bg-white p-6 rounded-3xl border border-slate-200 shadow-sm">
+                                <h2 class="text-xl font-bold mb-4 text-slate-800">학습 지문 설정</h2>
+                                <textarea id="passageInput" class="w-full h-64 p-4 border border-slate-200 rounded-xl outline-none focus:ring-2 focus:ring-indigo-500 mb-4 text-sm resize-none leading-relaxed" placeholder="영어 지문을 여기에 입력하세요.">${state.quizData ? state.quizData.passage : ''}</textarea>
+                                <button onclick="generateQuiz()" id="genBtn" class="w-full py-3 bg-indigo-600 text-white font-bold rounded-xl hover:bg-indigo-700 transition-all shadow-md active:scale-[0.98]">지문 저장 및 퀴즈 업데이트</button>
+                            </div>
+                        </div>
+                        <div class="lg:col-span-2">
+                            <div class="bg-white p-6 rounded-3xl border border-slate-200 shadow-sm">
+                                <div class="flex justify-between items-center mb-6">
+                                    <h2 class="text-xl font-bold text-slate-800">학생 제출 내역</h2>
+                                    <button onclick="downloadCSV()" class="px-4 py-2 bg-indigo-50 text-indigo-600 rounded-lg text-sm font-bold hover:bg-indigo-100 flex items-center gap-2 transition-all">
+                                        <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" /></svg>
+                                        CSV 내보내기
+                                    </button>
+                                </div>
+                                <div class="overflow-x-auto rounded-xl border border-slate-100">
+                                    <table class="w-full text-left">
+                                        <thead class="bg-slate-50"><tr class="text-slate-500 text-xs border-b font-bold uppercase tracking-wider"><th class="py-3 pl-6">학번</th><th class="py-3">이름</th><th class="py-3">점수</th><th class="py-3 pr-6">제출일시</th></tr></thead>
+                                        <tbody class="text-sm">${rows || '<tr><td colspan="4" class="py-10 text-center text-slate-300 italic">데이터가 없습니다.</td></tr>'}</tbody>
+                                    </table>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            `;
+        }
+
+        function renderStudentLogin() {
+            return `
+                <div class="max-w-md mx-auto py-24 px-6 animate-fade-in">
+                    <div class="bg-white p-10 rounded-[2.5rem] border border-slate-200 shadow-2xl text-center">
+                        <div class="w-16 h-16 bg-indigo-50 rounded-2xl flex items-center justify-center text-indigo-600 mx-auto mb-6 text-2xl font-bold italic">?</div>
+                        <h2 class="text-3xl font-bold mb-2 text-slate-800">학생 로그인</h2>
+                        <p class="text-slate-400 text-sm mb-10 leading-relaxed text-center">${CONFIG.projectName}에 오신 것을 환영합니다.</p>
+                        <div class="space-y-5 text-left">
+                            <div>
+                                <label class="text-xs font-bold text-slate-400 ml-1 mb-2 block font-mono">Student ID</label>
+                                <input id="idInput" type="text" placeholder="예: 20241001" class="w-full p-4 bg-slate-50 border border-slate-100 rounded-2xl outline-none focus:ring-2 focus:ring-indigo-500 font-medium text-center">
+                            </div>
+                            <div>
+                                <label class="text-xs font-bold text-slate-400 ml-1 mb-2 block font-mono">Full Name</label>
+                                <input id="nameInput" type="text" placeholder="예: 홍길동" class="w-full p-4 bg-slate-50 border border-slate-100 rounded-2xl outline-none focus:ring-2 focus:ring-indigo-500 font-medium text-center">
+                            </div>
+                            <button onclick="startStudentQuiz()" class="w-full py-4 bg-indigo-600 text-white font-bold rounded-2xl shadow-lg shadow-indigo-100 mt-4 active:scale-95 transition-all">학습 시작</button>
+                        </div>
+                    </div>
+                </div>
+            `;
+        }
+
+        function renderStudentQuiz() {
+            if (state.isFinished) return `
+                <div class="max-w-2xl mx-auto py-24 text-center animate-fade-in">
+                    <div class="w-24 h-24 bg-emerald-100 rounded-full flex items-center justify-center text-emerald-600 mx-auto mb-8 shadow-inner">
+                        <svg class="w-12 h-12" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7" /></svg>
+                    </div>
+                    <h2 class="text-4xl font-extrabold mb-2 text-slate-800">${state.studentName} 학생</h2>
+                    <p class="text-slate-400 mb-6 font-medium font-mono text-lg">ID: ${state.studentId}</p>
+                    <p class="text-2xl text-slate-500 mb-12">최종 성적: <span class="text-indigo-600 font-extrabold">${state.score} / ${state.quizData.questions.length}</span></p>
+                    <button onclick="setView('home')" class="px-12 py-4 bg-slate-900 text-white font-bold rounded-2xl shadow-xl hover:bg-slate-800 transition-all active:scale-95">메인으로 이동</button>
+                </div>
+            `;
+
+            if (!state.quizData) return `<div class="p-20 text-center text-slate-400 font-medium italic text-lg animate-pulse">교사 지문 등록 대기 중...</div>`;
+
+            const q = state.quizData.questions[state.currentIndex];
+            const targetChunks = state.userOrder.map((c, i) => `
+                <button onclick="removeChunk(${i})" class="px-4 py-2 bg-white border-2 rounded-xl font-medium shadow-sm border-indigo-200 hover:border-indigo-500 text-indigo-700 animate-fade-in transition-all">${c.text}</button>
+            `).join('');
+
+            const sourceChunks = state.availableChunks.map(c => `
+                <button onclick="addChunk(${c.id})" class="px-4 py-2 bg-indigo-50 border-2 border-indigo-50 rounded-xl font-medium text-indigo-700 hover:bg-indigo-600 hover:text-white shadow-sm transition-all active:scale-95">${c.text}</button>
+            `).join('');
+
+            return `
+                <div class="max-w-4xl mx-auto p-6 animate-fade-in space-y-8">
+                    <div class="flex justify-between items-center bg-white p-5 rounded-2xl shadow-sm border border-slate-200 font-bold">
+                        <span class="text-slate-400 text-xs tracking-widest uppercase">QUESTION ${state.currentIndex + 1} / ${state.quizData.questions.length}</span>
+                        <div class="text-right">
+                            <div class="text-indigo-600">${state.studentName}</div>
+                            <div class="text-[10px] text-slate-400 font-normal uppercase font-mono">ID: ${state.studentId}</div>
+                        </div>
+                    </div>
+                    <div class="bg-white p-10 rounded-[2rem] border border-slate-200 shadow-sm space-y-12">
+                        <div>
+                            <h3 class="text-xs font-bold text-slate-300 uppercase tracking-widest mb-6 font-mono">Sentence Board</h3>
+                            <div class="min-h-[160px] p-8 bg-slate-50 border-2 border-dashed border-slate-200 rounded-[2.5rem] flex flex-wrap gap-3 items-center content-center transition-all">
+                                ${targetChunks || '<p class="w-full text-center text-slate-300 italic font-medium">단어 조각들을 순서대로 클릭하여 문장을 완성하세요.</p>'}
+                            </div>
+                        </div>
+                        ${!state.showResult ? `<div><h3 class="text-xs font-bold text-slate-300 uppercase tracking-widest mb-6 font-mono">Available Fragments</h3><div class="flex flex-wrap gap-3">${sourceChunks}</div></div>` : ''}
+                        <div class="pt-8 border-t flex flex-col items-center space-y-6">
+                            ${state.showResult ? `<div class="w-full p-5 rounded-2xl text-center font-bold text-lg animate-fade-in ${state.showResult === 'correct' ? 'bg-emerald-50 text-emerald-600 border border-emerald-100' : 'bg-red-50 text-red-500 border border-red-100'}">${state.showResult === 'correct' ? '🎉 Perfect!' : '❌ Try again. Check the order.'}</div>` : ''}
+                            <button onclick="${state.showResult ? 'nextQuestion()' : 'checkAnswer()'}" ${!state.showResult && state.availableChunks.length > 0 ? 'disabled' : ''} class="px-20 py-5 bg-indigo-600 text-white font-black rounded-2xl shadow-xl shadow-indigo-100 disabled:opacity-20 transition-all active:scale-95 uppercase tracking-widest">
+                                ${state.showResult ? (state.currentIndex === state.quizData.questions.length - 1 ? 'Finish & Submit' : 'Next Question') : 'Check Answer'}
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            `;
+        }
+
+        window.generateQuiz = async () => {
+            const passage = document.getElementById('passageInput').value;
+            if (!passage.trim()) return;
+
+            const sentences = passage.split(/(?<=[.!?])\s+/).filter(s => s.trim().length > 10);
+            const questions = sentences.slice(0, 20).map(sentence => {
+                const words = sentence.trim().split(/\s+/);
+                const chunks = [];
+                let currentChunk = [];
+                words.forEach((word, idx) => {
+                    currentChunk.push(word);
+                    if (currentChunk.length >= 3 || idx === words.length - 1) {
+                        chunks.push(currentChunk.join(' '));
+                        currentChunk = [];
+                    }
+                });
+                return { original: sentence.trim(), chunks, correctOrder: chunks.map((_, i) => i) };
+            });
+
+            try {
+                await setDoc(doc(db, 'artifacts', CONFIG.appId, 'public', 'data', 'quizzes', 'active'), {
+                    passage, questions, updatedAt: Timestamp.now()
+                });
+                alert('학습 데이터가 서버에 저장되었습니다.');
+                state.view = 'home';
+                render();
+            } catch (e) { alert('저장 실패: ' + e.message); }
+        };
+
+        window.startStudentQuiz = () => {
+            const sid = document.getElementById('idInput').value;
+            const name = document.getElementById('nameInput').value;
+            if (!sid.trim() || !name.trim()) return alert('학번과 성명을 모두 입력해 주세요.');
+            if (!state.quizData) return alert('현재 준비된 퀴즈가 없습니다.');
+            
+            state.studentId = sid;
+            state.studentName = name;
+            state.currentIndex = 0; state.score = 0; state.isFinished = false;
+            initQuestion();
+            state.view = 'student_quiz';
+            render();
+        };
+
+        function initQuestion() {
+            const q = state.quizData.questions[state.currentIndex];
+            state.availableChunks = q.chunks.map((text, id) => ({ text, id })).sort(() => Math.random() - 0.5);
+            state.userOrder = []; state.showResult = null;
+        }
+
+        window.addChunk = (id) => {
+            const chunk = state.availableChunks.find(c => c.id === id);
+            state.userOrder.push(chunk);
+            state.availableChunks = state.availableChunks.filter(c => c.id !== id);
+            render();
+        };
+
+        window.removeChunk = (index) => {
+            const chunk = state.userOrder[index];
+            state.availableChunks.push(chunk);
+            state.userOrder.splice(index, 1);
+            render();
+        };
+
+        window.checkAnswer = () => {
+            const q = state.quizData.questions[state.currentIndex];
+            const isCorrect = state.userOrder.length === q.chunks.length && 
+                              state.userOrder.every((c, i) => c.id === q.correctOrder[i]);
+            if (isCorrect) state.score++;
+            state.showResult = isCorrect ? 'correct' : 'wrong';
+            render();
+        };
+
+        window.nextQuestion = async () => {
+            if (state.currentIndex < state.quizData.questions.length - 1) {
+                state.currentIndex++; initQuestion(); render();
+            } else {
+                state.isFinished = true; render();
+                await addDoc(collection(db, 'artifacts', CONFIG.appId, 'public', 'data', 'submissions'), {
+                    studentId: state.studentId,
+                    name: state.studentName,
+                    score: state.score,
+                    total: state.quizData.questions.length,
+                    submittedAt: Timestamp.now()
+                });
+            }
+        };
+
+        window.downloadCSV = () => {
+            const headers = ['Student ID', 'Name', 'Score', 'Total', 'Time'];
+            const rows = state.submissions.map(s => [
+                s.studentId || '-', s.name, s.score, s.total, 
+                s.submittedAt ? new Date(s.submittedAt.seconds * 1000).toLocaleString() : ''
+            ]);
+            const content = "\uFEFF" + [headers, ...rows].map(r => r.join(',')).join('\n');
+            const blob = new Blob([content], { type: 'text/csv;charset=utf-8;' });
+            const link = document.createElement("a");
+            link.href = URL.createObjectURL(blob);
+            link.download = `Quiz_Results_${new Date().toISOString().slice(0,10)}.csv`;
+            link.click();
+        };
+    </script>
+</body>
+</html>
